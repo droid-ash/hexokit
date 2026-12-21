@@ -19,7 +19,9 @@ import (
 	"unicode/utf8"
 
 	"hexokit/internal/cron"
+	"hexokit/internal/gigfacts"
 	"hexokit/internal/operator"
+	"hexokit/internal/riff"
 	"hexokit/internal/shellq"
 	"hexokit/internal/tmux"
 )
@@ -69,8 +71,12 @@ var outcomeDecoration = regexp.MustCompile("(?:[\\s\\p{Z}]*(?:\\*\\*|__|`))+$")
 type ExecOptions struct {
 	Server string
 	RunID  string
-	// Argv is the launcher command, run with the brief on stdin.
+	// Argv is the legacy raw launcher command, run with the brief on stdin.
+	// Mutually exclusive with Stream.
 	Argv []string
+	// Stream runs the headless agent via `gig run --stream` NDJSON.
+	// Mutually exclusive with Argv.
+	Stream *riff.StreamOptions
 	// Stdout and Stderr are the window's streams; the child's output is
 	// tee'd to them and to the run log.
 	Stdout, Stderr io.Writer
@@ -101,6 +107,7 @@ type ExecResult struct {
 	ExitCode int
 	Outcome  string
 	Failed   bool
+	Stream   *RunStreamMeta
 }
 
 // Exec runs the launcher for a run: record the start, feed the brief to the
@@ -109,8 +116,11 @@ type ExecResult struct {
 // every changed item still in the ledger and sends a push — the check already
 // consumed those items' edges, so nothing else would surface the failure.
 func Exec(ctx context.Context, opts ExecOptions) (ExecResult, error) {
-	if len(opts.Argv) == 0 {
-		return ExecResult{}, errors.New("run-exec needs a launcher command after --")
+	if opts.Stream == nil && len(opts.Argv) == 0 {
+		return ExecResult{}, errors.New("run-exec needs --stream or a launcher command after --")
+	}
+	if opts.Stream != nil && len(opts.Argv) > 0 {
+		return ExecResult{}, errors.New("run-exec: --stream and launcher arguments after -- are mutually exclusive")
 	}
 	dir, err := Dir(ctx, opts.Server)
 	if err != nil {
@@ -128,6 +138,7 @@ func Exec(ctx context.Context, opts ExecOptions) (ExecResult, error) {
 	}
 
 	exit, outcome := 0, ""
+	var streamMeta *RunStreamMeta
 	launch := true
 	if opts.SetupError != nil {
 		exit, launch = exitStartFailed, false
@@ -141,13 +152,17 @@ func Exec(ctx context.Context, opts ExecOptions) (ExecResult, error) {
 		}
 	}
 	if launch {
-		exit, outcome = runLauncher(ctx, opts, briefPath, logPath)
+		if opts.Stream != nil {
+			exit, outcome, streamMeta = runStreamLauncher(ctx, opts, briefPath, logPath)
+		} else {
+			exit, outcome = runLauncher(ctx, opts, briefPath, logPath)
+		}
 	}
-	res := ExecResult{ExitCode: exit, Outcome: outcome, Failed: exit != 0 || outcome == ""}
+	res := ExecResult{ExitCode: exit, Outcome: outcome, Failed: exit != 0 || outcome == "", Stream: streamMeta}
 
 	rec, _ := ReadRecord(recPath)
 	if res.Failed {
-		reportFailure(ctx, opts, rec, exit, logPath)
+		reportFailure(ctx, opts, rec, exit, logPath, streamMeta)
 	} else if launch {
 		noteCleanRun(ctx, opts, rec, logPath)
 	}
@@ -155,6 +170,14 @@ func Exec(ctx context.Context, opts ExecOptions) (ExecResult, error) {
 		r.EndedAt = FormatTime(nowTime())
 		r.ExitCode = &exit
 		r.Outcome = outcome
+		if streamMeta != nil {
+			r.Stream = streamMeta
+			if r.Transcript == "" && streamMeta.CLI != "" && streamMeta.SessionID != "" {
+				if ref := streamMeta.CLI + ":" + streamMeta.SessionID; gigfacts.ValidChatRef(ref) {
+					r.Transcript = ref
+				}
+			}
+		}
 	}); err != nil {
 		return res, fmt.Errorf("recording run end: %w", err)
 	}
@@ -294,6 +317,189 @@ func runLauncher(parent context.Context, opts ExecOptions, briefPath, logPath st
 	}
 }
 
+// runStreamLauncher executes the headless run via `gig run --stream` NDJSON,
+// streaming human-readable progress/usage/error lines to the run window and
+// log while feeding only assistant text into outcomeCapture.
+func runStreamLauncher(parent context.Context, opts ExecOptions, briefPath, logPath string) (int, string, *RunStreamMeta) {
+	ceiling := opts.Ceiling
+	if ceiling <= 0 {
+		ceiling = ExecCeiling
+	}
+	ctx, stop := signal.NotifyContext(parent, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, ceiling)
+	defer cancel()
+
+	logFile, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, fileMode)
+	if err != nil {
+		fmt.Fprintf(opts.Stderr, "run-exec: opening run log: %v\n", err)
+		return exitStartFailed, "", &RunStreamMeta{Error: err.Error()}
+	}
+	defer logFile.Close()
+	brief, err := os.Open(briefPath)
+	if err != nil {
+		fmt.Fprintf(opts.Stderr, "run-exec: opening brief: %v\n", err)
+		return exitStartFailed, "", &RunStreamMeta{Error: err.Error()}
+	}
+	defer brief.Close()
+
+	header := streamExecHeader(opts, originalTMUXFn(), workingDir())
+	_, _ = io.WriteString(logFile, header)
+	_, _ = io.WriteString(opts.Stdout, header)
+
+	outW := io.MultiWriter(opts.Stdout, logFile)
+	errW := io.MultiWriter(opts.Stderr, logFile)
+	capture := &outcomeCapture{}
+	textW := io.MultiWriter(outW, capture)
+	needNL := false
+	ensureNL := func() {
+		if needNL {
+			_, _ = io.WriteString(textW, "\n")
+			needNL = false
+		}
+	}
+
+	streamOpts := *opts.Stream
+	streamOpts.PromptReader = brief
+	streamOpts.Env = launcherEnv(originalTMUXFn(), logPath, opts.RunID, opts.Server)
+	streamOpts.Stderr = errW
+	streamOpts.Timeout = ceiling
+
+	res, err := riff.RunStream(ctx, streamOpts, func(ev riff.StreamEvent) {
+		renderStreamEvent(ev, outW, errW, textW, &needNL, ensureNL)
+	})
+	ensureNL()
+
+	meta := streamMetaFromResult(res)
+	switch {
+	case err == nil:
+		return 0, capture.Outcome(), meta
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		fmt.Fprintf(opts.Stderr, "run-exec: launcher exceeded %s\n", ceiling)
+		if meta == nil {
+			meta = &RunStreamMeta{}
+		}
+		if meta.Error == "" {
+			meta.Error = fmt.Sprintf("launcher exceeded %s", ceiling)
+		}
+		return exitTimedOut, capture.Outcome(), meta
+	default:
+		var streamErr *riff.StreamExitError
+		if errors.As(err, &streamErr) {
+			return streamErr.ExitCode, capture.Outcome(), meta
+		}
+		if res != nil && res.ExitCode != 0 {
+			return res.ExitCode, capture.Outcome(), meta
+		}
+		fmt.Fprintf(opts.Stderr, "run-exec: starting stream launcher: %v\n", err)
+		if meta == nil {
+			meta = &RunStreamMeta{}
+		}
+		if meta.Error == "" {
+			meta.Error = err.Error()
+		}
+		return exitStartFailed, capture.Outcome(), meta
+	}
+}
+
+func renderStreamEvent(ev riff.StreamEvent, outW, errW, textW io.Writer, needNL *bool, ensureNL func()) {
+	//exhaustive:enforce
+	switch ev.Type {
+	case riff.StreamEventStart:
+		ensureNL()
+		var b strings.Builder
+		fmt.Fprintf(&b, "[stream] start cli=%s role=%s transport=%s", ev.CLI, ev.Role, ev.Transport)
+		if ev.Model != "" {
+			fmt.Fprintf(&b, " model=%s", ev.Model)
+		}
+		if ev.Effort != "" {
+			fmt.Fprintf(&b, " effort=%s", ev.Effort)
+		}
+		b.WriteByte('\n')
+		_, _ = io.WriteString(outW, b.String())
+	case riff.StreamEventThought:
+		// Reasoning traces are omitted from stdout and outcomeCapture so
+		// internal narration cannot spoof the operator exit contract.
+	case riff.StreamEventText:
+		if ev.Text != "" {
+			_, _ = io.WriteString(textW, ev.Text)
+			*needNL = !strings.HasSuffix(ev.Text, "\n")
+		}
+	case riff.StreamEventToolStart:
+		ensureNL()
+		if ev.Title != "" {
+			fmt.Fprintf(outW, "[tool] start %s (%s)\n", ev.Name, ev.Title)
+		} else {
+			fmt.Fprintf(outW, "[tool] start %s\n", ev.Name)
+		}
+	case riff.StreamEventToolEnd:
+		ensureNL()
+		fmt.Fprintf(outW, "[tool] end %s status=%s\n", ev.Name, ev.Status)
+	case riff.StreamEventUsage:
+		ensureNL()
+		var parts []string
+		if ev.InputTokens != nil {
+			parts = append(parts, fmt.Sprintf("in=%d", *ev.InputTokens))
+		}
+		if ev.OutputTokens != nil {
+			parts = append(parts, fmt.Sprintf("out=%d", *ev.OutputTokens))
+		}
+		if ev.CapacityTokens != nil {
+			parts = append(parts, fmt.Sprintf("cap=%d", *ev.CapacityTokens))
+		}
+		if len(parts) > 0 {
+			fmt.Fprintf(outW, "[usage] %s\n", strings.Join(parts, " "))
+		}
+	case riff.StreamEventError:
+		ensureNL()
+		if msg := strings.TrimSpace(ev.Message); msg != "" {
+			fmt.Fprintf(errW, "[stream] error: %s\n", msg)
+		}
+	case riff.StreamEventDone:
+		ensureNL()
+		code := 0
+		if ev.ExitCode != nil {
+			code = *ev.ExitCode
+		}
+		if ev.StopReason != "" {
+			fmt.Fprintf(outW, "[stream] done exit=%d reason=%s\n", code, ev.StopReason)
+		} else {
+			fmt.Fprintf(outW, "[stream] done exit=%d\n", code)
+		}
+	}
+}
+
+func streamMetaFromResult(res *riff.StreamResult) *RunStreamMeta {
+	if res == nil {
+		return nil
+	}
+	meta := &RunStreamMeta{
+		CLI:        res.CLI,
+		Model:      res.Model,
+		Effort:     res.Effort,
+		Transport:  string(res.Transport),
+		SessionID:  res.SessionID,
+		StopReason: string(res.StopReason),
+		ToolCalls:  res.ToolCalls,
+		ToolErrors: res.ToolErrors,
+		Usage:      res.Usage,
+		Error:      strings.Join(res.Errors, "; "),
+	}
+	return meta
+}
+
+func streamExecHeader(opts ExecOptions, originalTMUX, cwd string) string {
+	role := opts.Stream.Role
+	if role == "" {
+		role = riff.DefaultRole
+	}
+	tail := "stream=true role=" + role
+	if opts.Stream.Preset != "" {
+		tail += " preset=" + opts.Stream.Preset
+	}
+	return formatExecHeader(opts, originalTMUX, cwd, tail)
+}
+
 // launcherEnv is the launcher's environment: the wrapper's, with $TMUX
 // restored so a bare tmux/rk/fab call in the run reaches the run's own server,
 // plus the run-log path for rk's self-log and the run's identity, which
@@ -308,13 +514,17 @@ func launcherEnv(originalTMUX, logPath, runID, server string) []string {
 // execHeader is the one diagnostic line written before the launcher starts,
 // recording what the launcher was handed.
 func execHeader(opts ExecOptions, originalTMUX, cwd string) string {
+	return formatExecHeader(opts, originalTMUX, cwd, "launcher="+shellq.QuoteArgv(opts.Argv))
+}
+
+func formatExecHeader(opts ExecOptions, originalTMUX, cwd, tail string) string {
 	socket := tmuxSocket(originalTMUX)
 	shown := socket
 	if shown == "" {
 		shown = tmuxSocketUnset
 	}
-	line := fmt.Sprintf("%s server=%s run=%s tmux=%s cwd=%s launcher=%s",
-		headerPrefix, operator.ServerLabel(opts.Server), opts.RunID, shown, cwd, shellq.QuoteArgv(opts.Argv))
+	line := fmt.Sprintf("%s server=%s run=%s tmux=%s cwd=%s %s",
+		headerPrefix, operator.ServerLabel(opts.Server), opts.RunID, shown, cwd, tail)
 	if socket != "" && filepath.Base(socket) != operator.ServerLabel(opts.Server) {
 		line += headerSocketWarn
 	}
@@ -352,8 +562,12 @@ func exitStatus(err error, stderr io.Writer) int {
 // reportFailure leaves the failure note on each changed item and pushes a
 // fail-silent notification — once per failure streak: the push is skipped when
 // the loop entry's newest own log line is itself a failure.
-func reportFailure(ctx context.Context, opts ExecOptions, rec Record, exit int, logPath string) {
-	detail := fmt.Sprintf("exit %d — %s", exit, logTail(logPath))
+func reportFailure(ctx context.Context, opts ExecOptions, rec Record, exit int, logPath string, streamMeta *RunStreamMeta) {
+	summary := logTail(logPath)
+	if streamMeta != nil && strings.TrimSpace(streamMeta.Error) != "" {
+		summary = collapseOneLine(streamMeta.Error, failureTailBytes)
+	}
+	detail := fmt.Sprintf("exit %d — %s", exit, summary)
 	text := operator.FailureNotePrefix + detail
 	if statePath, err := statePathFn(ctx, opts.Server); err == nil {
 		NoteFailure(statePath, rec.Changed, detail)
@@ -404,11 +618,15 @@ func logTail(path string) string {
 	if len(content) > failureTailBytes {
 		content = content[len(content)-failureTailBytes:]
 	}
-	tail := strings.Join(strings.Fields(strings.ToValidUTF8(content, "")), " ")
+	return collapseOneLine(content, failureTailBytes)
+}
+
+func collapseOneLine(s string, maxBytes int) string {
+	tail := strings.Join(strings.Fields(strings.ToValidUTF8(s, "")), " ")
 	if tail == "" {
 		return "no output"
 	}
-	for len(tail) > failureTailBytes || !utf8.ValidString(tail) {
+	for len(tail) > maxBytes || !utf8.ValidString(tail) {
 		tail = tail[:len(tail)-1]
 	}
 	return tail
