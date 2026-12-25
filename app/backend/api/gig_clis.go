@@ -9,6 +9,7 @@ import (
 
 	"hexokit/internal/gigfacts"
 	"hexokit/internal/gigsettings"
+	"hexokit/internal/riff"
 )
 
 // gig_clis.go — the Settings > Agents > Agent CLIs routes over gig's CLI
@@ -49,7 +50,10 @@ type gigCliStatusRow struct {
 type gigClisStatusDocument struct {
 	Installed bool              `json:"installed"`
 	CLIs      []gigCliStatusRow `json:"clis"`
-	Warnings  []string          `json:"warnings"`
+	// OperatorCLI is the CLI operator runs use when no workspace preset
+	// overrides the machine default; "" when gig could not resolve it.
+	OperatorCLI string   `json:"operator_cli,omitempty"`
+	Warnings    []string `json:"warnings"`
 }
 
 // MarshalJSON writes the not-installed document as {"installed":false},
@@ -165,10 +169,15 @@ func (s *Server) handleGetGigClisStatus(w http.ResponseWriter, r *http.Request) 
 	if warnings == nil {
 		warnings = []string{}
 	}
+	operatorCLI, err := riff.ResolveRoleCLI(r.Context(), "", riff.RoleFast, "")
+	if err != nil {
+		s.logger.Warn("resolving the operator's agent CLI failed", "error", err)
+	}
 	writeJSON(w, http.StatusOK, gigClisStatusDocument{
-		Installed: true,
-		CLIs:      rows,
-		Warnings:  warnings,
+		Installed:   true,
+		CLIs:        rows,
+		OperatorCLI: operatorCLI,
+		Warnings:    warnings,
 	})
 }
 
