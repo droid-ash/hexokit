@@ -291,6 +291,7 @@ describe("operator agent note", () => {
     const note = await screen.findByTestId("operator-agent-note");
     expect(note.textContent).toContain("Operator runs use OpenAI Codex CLI");
     expect(note.textContent).toContain("Run codex login on this host");
+    expect(note.textContent).toContain("unless the workspace's environment has its API key");
 
     vi.mocked(getGigClisStatus).mockResolvedValue({ installed: true, clis: [CLAUDE_ROW, CODEX_ROW], operator_cli: "claude" });
     rerender(<AgentClisSection machineDefault="claude" />);

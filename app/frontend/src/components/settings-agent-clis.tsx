@@ -107,7 +107,7 @@ function OperatorAgentNote({ cli }: { cli: GigCliStatusRow }) {
       {cli.auth.status === "not_installed" && " It isn't installed, so runs will fail."}
       {cli.auth.status === "unauthenticated" && (
         <>
-          {" "}It isn&apos;t signed in, so runs will fail.
+          {" "}HexoKit found no sign-in for it, so runs will fail unless the workspace&apos;s environment has its API key.
           {login && (
             <>
               {" "}Run <code>{login}</code> on this host.
