@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"os/exec"
 
 	"hexokit/internal/gigfacts"
@@ -169,7 +170,10 @@ func (s *Server) handleGetGigClisStatus(w http.ResponseWriter, r *http.Request) 
 	if warnings == nil {
 		warnings = []string{}
 	}
-	operatorCLI, err := riff.ResolveRoleCLI(r.Context(), "", riff.RoleFast, "")
+	// Resolved from home, where operator runs start by default: the daemon's own
+	// directory may be a checkout whose gig settings override the machine default.
+	home, _ := os.UserHomeDir()
+	operatorCLI, err := riff.ResolveRoleCLI(r.Context(), home, riff.RoleFast, "")
 	if err != nil {
 		s.logger.Warn("resolving the operator's agent CLI failed", "error", err)
 	}
